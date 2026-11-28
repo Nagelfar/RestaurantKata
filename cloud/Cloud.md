@@ -200,6 +200,7 @@ Now we need to create a managed-identity that runs our application and has acces
     principalId=$(az identity create --name dsa-user --resource-group dsa --location germanywestcentral --query principalId -o tsv)
     acrId=$(az acr show --name dsa25<group-number> --query id --output tsv)
     az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role acrpull --scope $acrId
+    
     storageId=$(az storage account show --resource-group dsa --name dsastorageaccount25<group-number> --query 'id' -o tsv)
     az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role "Storage Blob Data Owner" --scope $storageId
 
