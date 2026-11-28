@@ -1,82 +1,177 @@
 # Cloud Workshop
 
-The goal is to experiment with a Hyperscaler, deploy a couple of workloads and eventually run a version of the Kata in the cloud.
+The goal is to experiment with Azure, deploy a small HTTP function, and then run a version of the Restaurant Kata in the cloud.
+
+Follow these milestones:
+
+1. Invoke an HTTP function and observe successful, slow, and failing requests.
+2. Build and deploy **only the customer app** to learn how container deployment works.
+3. Connect your implemented services (or prepared mocks) and complete a restaurant visit.
+
+The repository includes the customer app, service contracts in [`services`](../services), and starting points in [`templates`](../templates/Readme.md). It does **not** include complete implementations of the other actors. Before milestone 3, implement them as described in the [Kata](../README.md), or ask your instructor for deployable mocks. The local Compose mock setup mounts specification files from your laptop; those files must be packaged into an image before those mocks can run in Azure.
+
+## Azure in a nutshell
+
+| Term | Meaning in this workshop |
+| --- | --- |
+| Subscription | The account boundary for billing, credits, quotas, and access permissions. |
+| Resource group | A named collection of resources that we can delete together after the workshop. |
+| Region | The Azure location hosting a resource; availability depends on your subscription and service. |
+| Function App | A host for your HTTP function; its hosting plan controls execution and pricing. |
+| Container registry (ACR) | A private store for the container images you build. |
+| Container Apps environment | A shared networking and hosting boundary for the restaurant apps. |
+| Container App | One deployed service, with its image, configuration, ingress, and replicas. |
+| Managed identity | An Azure identity that lets an app pull private images without storing a registry password. |
+
+```text
+Your Azure subscription
+├── restaurant-functions-<your suffix>
+│   └── Function App + its storage and monitoring resources
+└── restaurant-kata-<your suffix>
+    ├── Private container registry ← images pushed from your laptop
+    ├── Managed identity → permission to pull registry images
+    └── Container Apps environment
+        ├── Customer app ← HTTPS requests from your browser
+        └── Internal actor apps ← requests from the customer and other actors
+```
+
+## Costs and safe experimentation
+
+- [Azure for Students](https://azure.microsoft.com/en-us/free/students/) has eligibility rules and limited credits; it is not unlimited free hosting. Check your subscription's remaining credit before starting.
+- Check [Functions pricing](https://azure.microsoft.com/en-us/pricing/details/functions/), [Container Apps pricing](https://azure.microsoft.com/en-us/pricing/details/container-apps/), and [ACR pricing](https://azure.microsoft.com/en-us/pricing/details/container-registry/). Consumption allowances depend on the plan and subscription. A Basic registry has an ongoing cost; storage, monitoring/log ingestion, and network traffic can also incur charges.
+- Create a small [budget alert](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-acm-create-budgets) if your subscription supports it. **An alert is not a spending cap and does not stop resources.**
+- Only load-test your own workshop endpoint, with small request counts and concurrency. Stop the test when unexpected errors or costs appear.
+- Use fictional data. Do not put credentials or function URLs containing `code=` keys in Git, screenshots, shared chat, or logs. Internal ingress limits exposure but does not replace application authentication.
+- Keep all workshop resources in the two dedicated resource groups and complete [Cleanup](#cleanup), even if an exercise fails.
 
 ## Prerequisites
 
-- Install [Docker](https://www.docker.com/products/docker-desktop/) or similar tools (e.g. [Podman](https://podman-desktop.io))
-- Install [Azure CLI](https://learn.microsoft.com/en-gb/cli/azure/install-azure-cli?view=azure-cli-latest) (`brew install azure-cli`) and make [yourself familiar](https://learn.microsoft.com/en-gb/cli/azure/what-is-azure-cli?view=azure-cli-latest) with it
-    - Make sure you have an existing Azure Account ([free Student Account](https://learn.microsoft.com/en-us/azure/education-hub/about-azure-for-students) can be created [here](https://azure.microsoft.com/en-gb/free/students/))
-    - Confirm you've connected your CLI with your Azure Account by running`az login`
+- Have an Azure subscription available and access to the [Azure Portal](https://portal.azure.com/). Ask your instructor which subscription and region to use.
+- You need permission to create resources and register resource providers. The identity setup also needs permission to assign Azure roles (for example, Owner or an appropriate role-assignment administrator); **Contributor alone cannot assign roles**. Ask your instructor to perform that step if necessary.
+- Install and start [Docker Desktop](https://www.docker.com/products/docker-desktop/) with Linux containers and Buildx. These commands use Docker; [Podman](https://podman-desktop.io) users must adapt the build and login commands.
+- Install a current Azure CLI: [Windows](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli-windows), [macOS](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli-macos) (`brew install azure-cli`), or [Linux](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli-linux).
+- Use `curl` or [Bruno](https://www.usebruno.com) to call HTTP APIs. `hey` is optional.
+
+**Shell convention:** all command blocks below use Bash (macOS/Linux, or WSL on Windows). PowerShell users can use the portal route or open Bash; variable assignment and line continuations differ in PowerShell. Run container builds from the repository root, with these variables available in the same terminal.
+
+```bash
+az version
+docker version
+docker buildx version
+az login
+az account list --output table
+read -r -p "Subscription ID to use: " SUBSCRIPTION_ID
+az account set --subscription "$SUBSCRIPTION_ID"
+az account show --query '{name:name,id:id}' --output table
+```
+
+Choose a suffix that is unique across the class (and globally for the registry). Replace the example below before provisioning. Any placeholder like `<your suffix>` means the value **without angle brackets**; pasted angle brackets are shell redirection operators, not valid names.
+
+```bash
+SUFFIX=student4827
+LOCATION=germanywestcentral
+FUNCTION_RG="restaurant-functions-$SUFFIX"
+APP_RG="restaurant-kata-$SUFFIX"
+ACR_NAME="restaurant$SUFFIX"
+ENV_NAME=restaurant-environment
+IDENTITY_NAME=restaurant-pull
+CUSTOMER_APP=customer-app
+```
+
+Registry names must be globally unique, 5–50 characters, and alphanumeric (use lowercase here). Storage account names must be globally unique, 3–24 lowercase letters/digits; Function App names also need global uniqueness. Container App names use lowercase letters, digits, and hyphens, start with a letter, end with a letter/digit, have no consecutive hyphens, and are at most 32 characters. See [Azure naming rules](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-name-rules) for other resource types.
+
+Use **Germany West Central** (`germanywestcentral`) consistently in both routes. If your subscription or hosting plan cannot use it, choose an instructor-approved supported region and change `LOCATION` **before** creating resources; select that same region in the portal. Screenshots are illustrative: names, labels, runtime versions, and available plans can differ.
+
+**Checkpoint:** the selected subscription is correct, Docker reports a running server, and you understand which two groups you will delete. A successful login alone does not confirm deployment permissions or regional quota.
 
 ## Play around with Azure Functions
 
 First we will try out [Azure Functions](https://learn.microsoft.com/en-gb/azure/azure-functions/) as a runtime for simple HTTP services.
-The benefit of choosing Azure Functions is that:
-- we only pay what we use during handling a request (with a generous free-tier!),
-- it's simple to program and deploy, and
-- Azure Functions have build-in Logging & Monitoring for Observability.
+Azure Functions provides a managed runtime for small event-driven workloads. Consumption-based plans can scale down when idle, but execution, storage, and observability costs still need checking. We will use its logging and monitoring to connect HTTP responses to server-side behavior.
 
 ### Creating Function via the UI
 
-One way to create an Azure Function is to use the provided UI from the Azure Portal.
-(For more expert users: feel free to follow [this guide](https://learn.microsoft.com/en-us/azure/azure-functions/create-first-function-azure-developer-cli?tabs=linux%2Cget%2Cbash%2Cpowershell&pivots=programming-language-javascript) that provisions a function from your machine.)
-For now we will choose the 'Consumption'-Plan to be able to create Functions using the Web-Editor in the Portal
+Portal editing is **not available for every hosting plan, OS, runtime, or deployment method**. For the portal exercise, look for **Windows, Consumption, Node.js** with a supported runtime version, then confirm that creating an HTTP trigger and editing `Code + Test` are available. Do not assume that Flex Consumption or a Linux deployment provides the same editor.
+
+If that combination is unavailable, or the editor is read-only, use the [JavaScript first-function guide](https://learn.microsoft.com/en-us/azure/azure-functions/create-first-function-azure-developer-cli?pivots=programming-language-javascript) to develop locally and deploy instead. Keep the same HTTP experiments, but edit and redeploy locally after each change. Do not change to a paid dedicated plan just to match a screenshot.
+
+Check [portal development limitations](https://learn.microsoft.com/en-us/azure/azure-functions/functions-how-to-use-azure-function-app-settings) and [supported Node.js versions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-reference-node) before the session. The older screenshots below are navigation aids, not a guarantee of current portal compatibility.
 
 ![Create Consumption Function App](functions_create_consumption.png)
 
-Then create a new function within a new resource-group in the `Germany West Central` region using the `Node.js` runtime stack:
+Create a **Function App** in the resource group named by `FUNCTION_RG`, in your chosen `LOCATION`, using the supported `Node.js` runtime stack. The HTTP function itself is created inside that app later.
 
 ![Create functions in new resource group](functions_create_app.png)
 
-The remaining parameters can be left with their defaults and on the final screen click 'Create' and wait for the completion of the deployment (this can take 1-3 minutes).
+Review the plan and estimated costs before clicking **Create**. Keep the Function App's required storage account and Application Insights resources in `FUNCTION_RG` too; enable Application Insights for the experiments. Deployment can take several minutes.
 
-Once it's finished search / navigate to the newly created function!
+**Checkpoint:** the deployment reports success and the Function App appears in `FUNCTION_RG`. If it fails, open the resource group's **Deployments** entry and inspect the error before retrying.
 
 #### Helpful tools to use functions
 
 In order to invoke Azure functions from your machine you will need a tool to call an HTTP API.
 Take your preferred tool or pick one (or several) from the the following list:
 
-1) `curl` (installed on Mac via `brew install curl`) to call an HTTP endpoint.
-   use `curl -i <URL>` to call an GET HTTP endpoint and see the response in the shell.
-2) `hey` (installed on Mac via `brew install hey`) to call an HTTP endpoint several times (to 'load test' something)
-   use `hey -n 1000 <URL>` to call an endpoint for 1000 times or `hey -z 10s <URL>` to call an endpoint for 10 seconds
-3) [Bruno](https://www.usebruno.com) (or via `brew install bruno`) if you prefer a more UI based tool to test APIs.
+1. `curl` to inspect an HTTP response and measure latency. On Windows outside Bash, use `curl.exe` to avoid shell aliases.
+2. [Bruno](https://www.usebruno.com) if you prefer a UI-based API client.
+3. Optional: [hey](https://github.com/rakyll/hey) (`brew install hey` on macOS) for a bounded load test. Start with **20 requests and concurrency 2**, not an open-ended test.
 
 #### Review and use the default function endpoint
 
-In the functions main screen navigate to the 'Azure portal' action and select the `HTTP trigger` template and create it with the default options.
+Inside the Function App, create an **HTTP trigger** through the portal if supported. Choose **Function** authorization rather than Anonymous for this exercise. A function key is a shared secret, not individual user authentication.
 
 ![Setup your editor](functions_homescreen_azure_template.png)
 
-Afterwards you should get a screen similar to this screen that allows you to 1) `Test/Run` your function and 2) `Get function URL` for invoking it locally with a tool of your choice.
+Use **Test/Run** and **Get function URL** to test the function. Supply the name/query or JSON body expected by the generated template. Template code differs between Node.js programming models; follow the code generated for your app.
 
 ![Run functions](functions_details_run.png)
 
-**Assignment A**
-1. try to understand the functions default code,
-2. play around a bit with invoking the function via the Web-Portal,
-3. invoke the function via the URL from your laptop (e.g. using `curl` or any other tool for calling HTTP-APIs),
-4. investigate the `Invocations` and `Metrics` tabs after invoking the function,
-5. create some artificial load on the function by invoking the function often (e.g. write a small script or use the tool `hey` to call the HTTP endpoint)
+Read the URL into a variable without adding the key to shell history. This still exposes it to local process arguments during requests: use only a trusted workshop machine, and rotate the key if it is shared accidentally.
+
+```bash
+read -r -s -p "Paste the function URL (including its key): " FUNCTION_URL
+printf '\n'
+curl --max-time 15 -i "$FUNCTION_URL"
+curl --max-time 15 -sS -o /dev/null \
+    -w 'status=%{http_code} total_seconds=%{time_total}\n' "$FUNCTION_URL"
+# Optional: only run if hey is installed.
+hey -n 20 -c 2 -t 15 "$FUNCTION_URL"
+```
+
+Keep the URL quoted: it can contain `&` characters. Do not enable shell tracing (`set -x`) or export/share API-client collections containing the key.
+
+**Assignment A — establish a baseline**
+1. Identify how the default code reads input and produces its HTTP response.
+2. Invoke it in the portal and from your laptop; record the status, response body, and latency.
+3. Repeat a request a few times, then run the bounded load test if available.
+4. Find the corresponding invocations, failures, and execution durations in **Invocations**, **Metrics**, or Application Insights. Check the time range; telemetry may take several minutes to arrive.
+
+For each assignment, keep a small results table (without URLs or keys):
+
+| Experiment | Requests / concurrency | HTTP statuses | Client latency | Server duration / failures | Explanation |
+| --- | --- | --- | --- | --- | --- |
+| Baseline / error / delay / random | | | | | |
+
+**Checkpoint:** a valid baseline request succeeds, and you can locate its telemetry. Do not introduce failures until you can distinguish client results from server observations.
 
 #### Modify the default function endpoint
 
-Now we will use the editor in the `Code + Test` tab to modify the function code in different ways.
-For each modification we will invoke the function several times and capture our findings.
+Use `Code + Test` where supported, or your local editor and deployment route. Save a copy of the working handler before changing it. Restore the baseline between assignments so that each experiment changes only one behavior.
 
 **Assignment B**
-1. Change the function to throw an error on each invocation (hint: use `throw "Error";`)
-2. Call the function several times - what can be observed in the portal and the responses?
+1. Throw an error inside the handler (hint: `throw new Error("Workshop failure");`).
+2. Invoke it and compare status codes, response bodies, and failure telemetry to the baseline. Does the platform return an HTTP 500? Where is the exception visible?
 
 **Assignment C**
-1. Change the function to sleep/wait for a couple of seconds (hint: use e.g. `await new Promise(r => setTimeout(r, 2000));` as a sleep implementation)
-2. Call the function several times - what can be observed in the portal and the responses?
+1. Add a two-second asynchronous delay inside an async handler (hint: `await new Promise(r => setTimeout(r, 2000));`).
+2. Compare client latency and server execution duration with the baseline. Does a slow request necessarily fail? What happens if the client's timeout is shorter than the delay?
 
 **Assignment D**
-1. Change the function to sometimes/randomly either sleep/wait or fail with an error (hint: use e.g. `Math.random()` and then check if the value is above or below a threshold to decide which way you 'fail')
-2. Call the function several times - what can be observed in the portal and the responses?
+1. Use `Math.random()` to choose between a normal response, a two-second delay, and an error. Record your chosen probabilities.
+2. Repeat the same bounded test. Compare the distribution of statuses and latencies, not just the average. A small sample need not match the probabilities exactly.
+3. Reflect: why might the first request after inactivity be slower (cold start)? How do client/network overhead and server duration differ? Can you see replica/instance changes, or is this test too small to draw conclusions about scaling?
+
+Restore the successful handler and remove the URL from your terminal with `unset FUNCTION_URL`.
 
 ## Execute the Kata in the cloud
 
