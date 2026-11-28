@@ -175,158 +175,271 @@ Restore the successful handler and remove the URL from your terminal with `unset
 
 ## Execute the Kata in the cloud
 
-We will deploy the first version (if you dare: the second version) of the Kata as distributed application in Azure.
-This time we will use [Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/overview), a service that hosts prepared containers in the cloud.
+We will deploy the first version (optionally the second version) using [Azure Container Apps](https://learn.microsoft.com/en-us/azure/container-apps/overview), which hosts container images.
 
-For this exercise you can either use the Azure Portal/the UI - or follow the proposed `az` CLI commands!
+Choose the portal or CLI provisioning route; they describe the **same resources**, so do not create duplicates. Image building still happens on your laptop. Keep all actors in the **same Container Apps environment** so internal HTTP ingress can connect them.
+
+### Ports, endpoints, and configuration
+
+The following ports are a workshop convention based on the Node Compose setup, not a guarantee about your implementation. Configure each listener explicitly: Node services typically use `PORT`, and .NET services use `ASPNETCORE_URLS=http://+:<port>`. Listen on all interfaces, not just `localhost`. The ingress target port must match the real listener; `EXPOSE` in a Dockerfile does not configure it.
+
+| Actor / app name | Target port | HTTP ingress | Outgoing endpoint variables |
+| --- | --- | --- | --- |
+| Customer / `customer-app` | 8080 | External (browser and Delivery callbacks) | `APIs__GuestExperience`, `APIs__TableService`, `APIs__Billing` |
+| Guest Experience / `guestexperience` | 8081 | Internal | `API_FOODPREPERATION` |
+| Table Service / `tableservice` | 8082 | Internal | `API_DELIVERY`, `API_FOODPREPERATION` |
+| Billing / `billing` | 8083 | Internal | `API_GUEST_EXPERIENCE` |
+| Delivery / `delivery` | 8084 | Internal | `API_CUSTOMER`, `API_BILLING` |
+| Food Preparation / `foodpreparation` | 8085 | Internal | `API_DELIVERY` |
+
+The customer variables are implemented in this repository and default to `null` in `customer/appsettings.json`. The actor variables above are **examples from `docker-compose.node.yml`**: your implementations must read them, or you must substitute your own configuration names. `API_FOODPREPERATION` preserves the spelling in that Compose file. Templates alone do not implement these actor contracts or variables.
+
+Use each app's **actual ingress FQDN**, retrieved from Azure, as its endpoint. For the customer's .NET HTTP clients, use an absolute URL with a scheme and trailing slash, such as `https://<actual guestexperience FQDN>/`. Do not use laptop `localhost`, Compose hostnames, or published host ports. Other actors must use the URL format expected by their code; check whether it accepts a full URL rather than copying the Compose values blindly.
+
+HTTP ingress exposes HTTPS on the standard port and forwards traffic to the target port inside the container. An internal app's URL is reachable from apps in its environment, **not directly from your laptop**. Only enable external ingress where an outside client truly needs it; the customer is the public entry point here. These demo endpoints are not production-ready authentication.
 
 ### Prepare everything for the images
 
-First we need to create a private container registry to hold our container images that we will deploy afterwards.
+Create a private registry for the images. Leave the registry admin user disabled: your Azure login pushes images, and the managed identity pulls them.
 
 #### Using the UI
 
 Search for 'Container Registry' and create a new one.
 
-- Create a new resource group that will host your application (in the screenshot `dsa` is used)
-- You need to provide a unique registry name: use `dsa25<group-number>`
-- Make sure you choose an appropriate region (e.g. `West Europe` or `Austria East`)
-- Pricing should be the `Basic` plan
-- The rest of the settings can be kept with the defaults
+- Create the resource group named by `APP_RG`.
+- Use the unique registry name in `ACR_NAME`, and the region in `LOCATION`.
+- Choose **Basic** pricing and **RBAC Registry Permissions** as the registry's role-assignment permissions mode. The `AcrPull` instructions below assume this mode, not the ABAC repository-permissions mode.
+- Keep the admin user disabled. For this introductory exercise, allow the public registry endpoint with authenticated access; private endpoints require additional networking.
 
 ![Container Registry Dialog](container_registry.png)
 
 #### Using CLI
 
-First create a resource group to hold our application
+```bash
+az extension add --name containerapp --upgrade
+az provider register --namespace Microsoft.ContainerRegistry --wait
+az provider register --namespace Microsoft.App --wait
+az provider register --namespace Microsoft.OperationalInsights --wait
+az provider register --namespace Microsoft.ManagedIdentity --wait
 
-    az group create --name dsa --location austriaeast
+az group create --name "$APP_RG" --location "$LOCATION"
+az acr create --name "$ACR_NAME" --resource-group "$APP_RG" \
+    --location "$LOCATION" --sku Basic --role-assignment-mode rbac
+ACR_SERVER=$(az acr show --name "$ACR_NAME" --resource-group "$APP_RG" \
+    --query loginServer --output tsv)
+az acr login --name "$ACR_NAME"
+```
 
-Then we add the container registry
+Portal users also run the `ACR_SERVER` lookup and login commands before building. Use the returned login server rather than assuming its hostname.
 
-    az provider register --namespace Microsoft.ContainerRegistry
-    az acr create --name dsa25<group-number> --resource-group dsa --sku Basic
+**Checkpoint:** the registry exists in `APP_RG`, and `az acr login` succeeds. Your human account needs image-push permissions; assigning `AcrPull` to the app identity does not grant your account push access. Ask the instructor for the appropriate registry-scoped access rather than enabling admin passwords.
 
 ### Build and Push Images to the registry
 
-Now we have a container registry that can host our application images - let's prepare the images and push them!
+Container Apps requires Linux images compatible with **`linux/amd64`**; do not push an ARM64-only image from an Apple Silicon laptop. A multi-platform image is optional, but must include AMD64. See the [container requirements](https://learn.microsoft.com/en-us/azure/container-apps/containers).
 
-On your hosts CLI make sure your logged in the container registry using the following command
+From the repository root:
 
-    az acr login --name dsa25<group-number>
+```bash
+docker buildx inspect --bootstrap
+# If your existing builder cannot build AMD64, create a Docker-container builder:
+# docker buildx create --driver docker-container --use
 
-When we build images on our machine we need to make sure that containers are build with `linux/arm64`.
-One way to achieve this can be done via multi builds, that can be enabled via the following command
+IMAGE_TAG=workshop1
+CUSTOMER_IMAGE="$ACR_SERVER/restaurant/restaurant-customer:$IMAGE_TAG"
+docker buildx build --platform linux/amd64 \
+    --tag "$CUSTOMER_IMAGE" --push ./customer
+az acr repository show-tags --name "$ACR_NAME" \
+    --repository restaurant/restaurant-customer --output table
+```
 
-    docker buildx create --use
+Use a new tag when rebuilding (for example `workshop2`) and update the app's image explicitly; a pushed tag alone does not redeploy the app.
 
-Now we can build and push all docker images from our applications.
-Let's start with the customer application - from the repository root:
+**Checkpoint:** the build succeeds and the tag appears in the registry. For milestone 2, stop here with the customer image. For milestone 3, repeat the build for each implemented actor with its own Dockerfile/build context. For example, **only after** you have created `services/GuestExperience`:
 
-    docker buildx build --platform linux/amd64,linux/arm64 --tag dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest --push customer
+```bash
+docker buildx build --platform linux/amd64 \
+    --tag "$ACR_SERVER/restaurant/restaurant-guestexperience:$IMAGE_TAG" \
+    --push ./services/GuestExperience
+```
 
-Repeat this for each service that has an implementation and a `Dockerfile`. Replace `<group-number>`, `<service actor>`, and `<service folder>` with your registry name, image name, and the path to the service's build context:
-
-    docker buildx build --platform linux/amd64,linux/arm64 --tag dsa25<group-number>.azurecr.io/restaurant/restaurant-<service actor>:latest --push <service folder>
+Repeat for `tableservice`, `billing`, `delivery`, and `foodpreparation`, using the actual folders in your solution. Contract YAML files alone are not runnable container images.
 
 
 #### Verify images work locally
 
-Now pull and run the customer image locally to verify it starts. Open <http://localhost:8080> in your browser, then press `Ctrl+C` to stop the container:
+Pull and run the customer image with its listener explicitly set:
 
-    docker pull dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest
-    docker run --rm -p 8080:8080 dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest
+```bash
+docker pull --platform linux/amd64 "$CUSTOMER_IMAGE"
+docker run --rm --platform linux/amd64 -p 8080:8080 \
+    -e ASPNETCORE_URLS=http://+:8080 "$CUSTOMER_IMAGE"
+```
+
+Open <http://localhost:8080> in your browser; press `Ctrl+C` to stop the container. AMD64 emulation on ARM laptops may be slower. If port 8080 is occupied, map `8086:8080` and browse port 8086.
+
+**Checkpoint:** startup logs show a listener on port 8080 and the landing page loads. **Retrieving a menu, ordering, and billing will not work yet** because the actor endpoints are unset. This is the expected customer-only milestone, not a complete restaurant test.
 
 ![Container on Registry Dialog](container_on_registry.png)
 
 ### Prepare the Container App to run our images
 
-Now we will create the actual `container app` to run our services.
+Create the environment and registry-pull identity, then deploy the customer. Unlike Azure Functions, these ordinary Container Apps do **not** need a runtime storage account or a `Storage Blob Data Owner` role. Any future persistence requirement is a separate exercise.
 
 #### Using the UI
 
-Let's create the customer app first in your resource group!
-Choose a name for the customer app, e.g. `customer-application`and select `Germany West Central` as region.
+1. In `APP_RG`, create a **user-assigned managed identity** named `IDENTITY_NAME` in `LOCATION`.
+2. In the registry's **Access control (IAM)**, assign **AcrPull** to that identity, scoped to this registry.
+3. Confirm the registry allows ARM-audience authentication for managed-identity pulls (see the CLI setting below).
+4. Create the customer app named `customer-app` in `APP_RG` and `LOCATION`. Create/select the environment named `ENV_NAME` with workload profiles and use its **Consumption** profile.
 
 ![Create a Container App](container_app_create.png)
 
-Name the container-app `customer-application` as well and select the correct image from your previously created registry.
+Select the customer image and tag from your registry. Attach the user-assigned identity to the app and select it for registry authentication; do not paste registry passwords. If the creation wizard does not expose identity-based image pulls, use the CLI route below rather than enabling the admin user.
 
 ![Configure Customer App](container_app_container.png)
 
-For now we allow public ingress on port `8080` to be able to easily test our deployed application.
+Enable external **HTTP ingress**, target port **8080**, with insecure HTTP access disabled. Set `ASPNETCORE_URLS` to `http://+:8080`. HTTPS terminates at Azure ingress; the container itself listens on HTTP.
 
 ![Enable Public Ingress](container_app_ingress.png)
 
-After creating the application you should be able to browse the URL and see the start screen of the customer application!
+For this in-memory Kata, use **one replica** (minimum 1, maximum 1) for each app while testing. This incurs idle compute charges, but avoids scale-to-zero cold starts and inconsistent state across replicas. Restarts and new revisions still lose in-memory data; this is not durable storage or a production scaling strategy.
 
-Now continue to setup the other services from the Kata in the same way.
+**Checkpoint:** the active revision is healthy, and the customer app's HTTPS URL shows the landing page. Menu actions still need the other actors.
 
-After you've deployed all services you need to configure the environment variables so that the point to the correct endpoints.
-You can do this by editing the existing image and setting the environment variables:
+For milestone 3, create the actor apps in the **same environment**, using the ports and internal ingress from the table. Set their listener variables too. After deploying all actors, use **Containers / Edit and deploy** (labels may differ) to add outgoing endpoint variables, creating a new revision:
 
 ![Setting Environment Variables](functions_environment_variables.png)
 
-Afterwards you should be able to use the customer application normally!
+Use the endpoint wiring and end-to-end checkpoint below for either provisioning route.
 
 #### Using the CLI
 
-This follows loosely this article: https://learn.microsoft.com/en-us/azure/azure-functions/functions-deploy-container-apps?tabs=acr%2Cbash&pivots=programming-language-powershell
+Follow the [managed-identity image-pull guide](https://learn.microsoft.com/en-us/azure/container-apps/managed-identity-image-pull), not the guide for hosting Azure Functions on Container Apps.
 
-First we need to create the environment the app uses
+```bash
+az containerapp env create --name "$ENV_NAME" --resource-group "$APP_RG" \
+    --enable-workload-profiles --location "$LOCATION"
 
-    az containerapp env create \
-        --name dsa-app-environment \
-        --resource-group dsa \
-        --enable-workload-profiles \
-        --location "germanywestcentral"
+az identity create --name "$IDENTITY_NAME" --resource-group "$APP_RG" \
+    --location "$LOCATION"
+PRINCIPAL_ID=$(az identity show --name "$IDENTITY_NAME" \
+    --resource-group "$APP_RG" --query principalId --output tsv)
+UAMI_RESOURCE_ID=$(az identity show --name "$IDENTITY_NAME" \
+    --resource-group "$APP_RG" --query id --output tsv)
+ACR_ID=$(az acr show --name "$ACR_NAME" --resource-group "$APP_RG" \
+    --query id --output tsv)
+az role assignment create --assignee-object-id "$PRINCIPAL_ID" \
+    --assignee-principal-type ServicePrincipal --role AcrPull --scope "$ACR_ID"
+az acr config authentication-as-arm update --registry "$ACR_NAME" --status enabled
+```
 
-Then we create a storage account for the apps runtime
+**Checkpoint:** the environment and identity exist, and the registry-scoped role assignment succeeds. Role propagation can take several minutes; if pulling fails immediately, inspect the error and allow time before retrying. ABAC-enabled registries need different repository roles; use the RBAC mode chosen above for this workshop.
 
-    az storage account create \
-        --name dsastorageaccount25<group-number> \
-        --location germanywestcentral \
-        --resource-group dsa \
-        --sku Standard_LRS \
-        --allow-blob-public-access false \
-        --allow-shared-key-access false
+Attach the identity **and** select it for registry pulls:
 
-Now we need to create a managed-identity that runs our application and has access to resources
+```bash
+az containerapp create --resource-group "$APP_RG" --name "$CUSTOMER_APP" \
+    --environment "$ENV_NAME" \
+    --user-assigned "$UAMI_RESOURCE_ID" --registry-identity "$UAMI_RESOURCE_ID" \
+    --registry-server "$ACR_SERVER" --image "$CUSTOMER_IMAGE" \
+    --target-port 8080 --ingress external \
+    --env-vars "ASPNETCORE_URLS=http://+:8080" \
+    --min-replicas 1 --max-replicas 1 \
+    --workload-profile-name Consumption
 
-    principalId=$(az identity create --name dsa-user --resource-group dsa --location germanywestcentral --query principalId -o tsv)
-    acrId=$(az acr show --name dsa25<group-number> --query id --output tsv)
-    az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role acrpull --scope $acrId
-    
-    storageId=$(az storage account show --resource-group dsa --name dsastorageaccount25<group-number> --query 'id' -o tsv)
-    az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role "Storage Blob Data Owner" --scope $storageId
+CUSTOMER_FQDN=$(az containerapp show --name "$CUSTOMER_APP" \
+    --resource-group "$APP_RG" --query properties.configuration.ingress.fqdn --output tsv)
+printf 'Open https://%s/\n' "$CUSTOMER_FQDN"
+curl --max-time 30 -I "https://$CUSTOMER_FQDN/"
+```
 
+**Checkpoint:** the HTTPS landing page loads and the revision is healthy. Stop here if you are doing the customer-only milestone.
 
+For milestone 3, deploy each built actor image. This example assumes your Guest Experience implementation reads `PORT`; for .NET, substitute `ASPNETCORE_URLS=http://+:8081`.
 
-Finally we create the actual container app for the `customer` application using the environment we specified earlier and the image we pushed
+```bash
+az containerapp create --resource-group "$APP_RG" --name guestexperience \
+    --environment "$ENV_NAME" \
+    --user-assigned "$UAMI_RESOURCE_ID" --registry-identity "$UAMI_RESOURCE_ID" \
+    --registry-server "$ACR_SERVER" \
+    --image "$ACR_SERVER/restaurant/restaurant-guestexperience:$IMAGE_TAG" \
+    --target-port 8081 --ingress internal --env-vars PORT=8081 \
+    --min-replicas 1 --max-replicas 1 --workload-profile-name Consumption
+```
 
-    UAMI_RESOURCE_ID=$(az identity show --name dsa-user --resource-group dsa --query id -o tsv)
+Repeat for the remaining actors, substituting their names, image tags, target ports, and listener variables from the table. Then wire their outgoing endpoints.
 
-    az containerapp create \
-        --resource-group dsa \
-        --name customer-app \
-        --environment dsa-app-environment \
-        --registry-identity $UAMI_RESOURCE_ID \
-        --registry-server dsa25<group-number>.azurecr.io \
-        --image dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest \
-        --target-port 8080 \
-        --ingress external \
-        --workload-profile-name "Consumption" \
-        --query properties.configuration.ingress.fqdn
+### Wire endpoints and complete a restaurant visit
 
-After running this command successfully you should see a message similar to _Container app created. Access your app at https://customer-app.<..some subdomain>.germanywestcentral.azurecontainerapps.io/_.
-Clicking this link should take you to the customer start screen!
+Retrieve the customer-facing actors' FQDNs and configure the customer:
 
-Now repeat the `az containerapp create` command for all the other services and then configure the paths to the other services using environment variables in the UI.
+```bash
+GUEST_FQDN=$(az containerapp show --name guestexperience --resource-group "$APP_RG" \
+    --query properties.configuration.ingress.fqdn --output tsv)
+TABLE_FQDN=$(az containerapp show --name tableservice --resource-group "$APP_RG" \
+    --query properties.configuration.ingress.fqdn --output tsv)
+BILLING_FQDN=$(az containerapp show --name billing --resource-group "$APP_RG" \
+    --query properties.configuration.ingress.fqdn --output tsv)
+
+az containerapp update --name "$CUSTOMER_APP" --resource-group "$APP_RG" \
+    --set-env-vars "APIs__GuestExperience=https://$GUEST_FQDN/" \
+    "APIs__TableService=https://$TABLE_FQDN/" \
+    "APIs__Billing=https://$BILLING_FQDN/"
+```
+
+Retrieve Delivery and Food Preparation FQDNs in the same way and configure **every outgoing link** in the table. For example, if Delivery reads `API_CUSTOMER` as an absolute URL, set it to `https://$CUSTOMER_FQDN/` so it can call the customer's delivery endpoints. Use `az containerapp update --set-env-vars` or the portal; do not assume Azure discovers dependencies automatically.
+
+**Final checkpoint:** retrieve the menu, place an order, observe delivery, request the bill, and pay. Use customer and actor logs to trace the requests. Restarting or redeploying any actor may clear its in-memory state, so begin a fresh restaurant visit after configuration changes.
+
+Optional reflection: after the working single-replica test, consider what changes would be required for multiple replicas or scale-to-zero. Which actors keep state? How would cold starts, retries, and duplicate delivery affect the user?
+
+## Troubleshooting
+
+Start with the resource group's **Deployments**, then the Container App's **Revisions**, **Log stream**, and **Metrics**. Console logs show your code's output; system logs explain provisioning, image pulls, and replica startup.
+
+```bash
+az containerapp revision list --name "$CUSTOMER_APP" \
+    --resource-group "$APP_RG" --output table
+az containerapp logs show --name "$CUSTOMER_APP" \
+    --resource-group "$APP_RG" --type system --tail 30
+az containerapp logs show --name "$CUSTOMER_APP" \
+    --resource-group "$APP_RG" --type console --tail 30
+```
+
+| Symptom | What to check |
+| --- | --- |
+| CLI option not recognized | Use a current Azure CLI / Container Apps extension and the command's `--help`. Portal and CLI support evolves. |
+| Authorization or provider-registration failure | Confirm the selected subscription and ask the instructor to check resource and role-assignment permissions. |
+| Region/plan unavailable or quota error | Read the deployment error; use a supported region approved for your subscription. Do not switch to an expensive plan as a workaround. |
+| Function editor missing/read-only | Check plan, OS, runtime, and deployment method; use the local-development route above. |
+| Function returns 401/403 | Check Function authorization and the key; a permission failure is not the experiment's intended handler error. |
+| ACR login/push fails | Check Docker is running, login server spelling, selected subscription, and your account's registry push permissions. |
+| Image pull fails | Check image/tag existence, AMD64 support, attached identity, registry authentication identity, RBAC mode, `AcrPull` scope, ARM authentication, and role propagation. |
+| App returns 502/503 or startup fails | Check revision/system logs and the actual listener; it must bind all interfaces on the ingress target port. |
+| Landing page works, but menu/orders fail | Deploy the actors, set all outgoing variables, and use actual HTTPS ingress URLs. Check the called actor's logs. |
+| Internal endpoint cannot be reached from laptop | Expected: internal ingress accepts traffic only from the same environment. Test through the customer or from an app inside that environment. |
+| Metrics or invocations appear empty | Confirm Application Insights is enabled, the time range and selected resource are correct, and wait for ingestion. |
+| Orders disappear or look inconsistent | In-memory state is lost on restart/revision changes and is not shared across replicas. Use one replica for this exercise. |
+
+Before asking for help, record the stage, resource name, HTTP status, and sanitized error message. Never include keys, tokens, or full keyed function URLs.
 
 ## Cleanup
 
-Don't forget to manually delete your resource group once your done.
-This ensures that your not paying/consuming any unnecessary resources.
-You can delete either via the UI or by using the following command in the CLI
+Delete **both** dedicated workshop resource groups: the Functions group (including its storage and monitoring) and the Container Apps group (including the registry, environment, identity, and logging resources). Stopping an app is not equivalent to deleting chargeable resources.
 
-    az group delete --name dsa
+In the portal, review each group's resource list and select **Delete resource group**. Or, in your Bash session:
+
+```bash
+az account show --query '{name:name,id:id}' --output table
+printf 'Review groups before deletion: %s and %s\n' "$FUNCTION_RG" "$APP_RG"
+az resource list --resource-group "$FUNCTION_RG" --output table
+az resource list --resource-group "$APP_RG" --output table
+# These commands ask for confirmation. Do not delete a shared/class resource group.
+az group delete --name "$FUNCTION_RG"
+az group delete --name "$APP_RG"
+az group exists --name "$FUNCTION_RG"
+az group exists --name "$APP_RG"
+```
+
+**Cleanup checkpoint:** both existence checks return `false`, or the portal confirms both groups are gone. If you used another terminal, restore the exact group names first; if you skipped an exercise, only delete groups you actually created. If the portal created storage or monitoring resources elsewhere, review and delete those workshop-only resources too. Check Cost Management afterwards; billing data can lag behind deletion.
