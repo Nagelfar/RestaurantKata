@@ -130,16 +130,17 @@ Let's start with the customer application - from the repository root:
 
     docker buildx build --platform linux/amd64,linux/arm64 --tag dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest --push customer
 
-Now you need to do the same for all of your services
+Repeat this for each service that has an implementation and a `Dockerfile`. Replace `<group-number>`, `<service actor>`, and `<service folder>` with your registry name, image name, and the path to the service's build context:
 
     docker buildx build --platform linux/amd64,linux/arm64 --tag dsa25<group-number>.azurecr.io/restaurant/restaurant-<service actor>:latest --push <service folder>
 
 
 #### Verify images work locally
 
-Now pull and start the images you've pushed to the registry back to your machine to verify everything worked fine sofar.
+Now pull and run the customer image locally to verify it starts. Open <http://localhost:8080> in your browser, then press `Ctrl+C` to stop the container:
 
     docker pull dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest
+    docker run --rm -p 8080:8080 dsa25<group-number>.azurecr.io/restaurant/restaurant-customer:latest
 
 ![Container on Registry Dialog](container_on_registry.png)
 
@@ -205,8 +206,6 @@ Now we need to create a managed-identity that runs our application and has acces
     az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role "Storage Blob Data Owner" --scope $storageId
 
 
-
-az functionapp create --name <APP_NAME> --storage-account <STORAGE_NAME> --environment MyContainerappEnvironment --workload-profile-name "Consumption" --resource-group AzureFunctionsContainers-rg --functions-version 4 --assign-identity $UAMI_RESOURCE_ID
 
 Finally we create the actual container app for the `customer` application using the environment we specified earlier and the image we pushed
 
